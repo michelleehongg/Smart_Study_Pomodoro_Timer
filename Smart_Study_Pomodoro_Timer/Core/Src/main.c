@@ -30,9 +30,13 @@
 #include "event_groups.h"
 #include <stdio.h>
 #include <string.h>
-
 #include "wifi.h"//leaadd
 #include "es_wifi_io.h"
+#include "vl53l0x_def.h"
+#include "vl53l0x_tof.h"
+#include "vl53l0x_api.h"
+#include "../../../Drivers/BSP/B-L475E-IOT01/stm32l475e_iot01_magneto.h"
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -59,6 +63,10 @@ typedef struct {//leaadd
     uint16_t  value2;     // e.g. break minutes
 } Event;
 
+typedef enum{
+    BOARD_NOT_COVERED,
+    BOARD_COVERED
+} CoverState;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -75,7 +83,6 @@ typedef struct {//leaadd
 #define DEFAULT_BREAK_TIME_MS  (30 * 1000)   // default 30 s for testing
 #define BREAK_TIMER_FLAG (1UL << 4)
 
-
 #define PWM_MAX_DUTY       65535
 #define PWM_UPDATE_MS      100
 #define BLINK_INTERVAL_MS  100
@@ -85,12 +92,26 @@ typedef struct {//leaadd
 #define CHEAT_FLAG          (1UL << 7)
 #define EVENT_QUEUE_LENGTH  10
 /* Update SSID and PASSWORD with own Access point settings */
-#define WIFI_SSID     "iPhone"
-#define WIFI_PASSWORD "handsome"
+#define WIFI_SSID     "Michelle2324"
+#define WIFI_PASSWORD "5108266063"
 
 #define REMOTE_PORT          8002
 #define WIFI_WRITE_TIMEOUT   10000   // ms
 #define WIFI_READ_TIMEOUT    1000    // ms, shorter than lab 5 (10 s)
+
+#define GRACE_TIMER_FLAG (1UL << 8)
+
+#define GRACE_PERIOD_MS (10 * 1000)
+
+#define TOF_PHONE_PRESENT_MM 50
+#define TOF_HYSTERESIS_MM 10
+
+#define MAG_EMPTY_THRESHOLD  500.0f
+
+#define PHONE_MAG_MIN        7000.0f
+#define PHONE_MAG_MAX        7600.0f
+
+#define MAGNET_CHEAT_LIMIT   6500.0f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -125,6 +146,7 @@ TaskHandle_t xButtonTaskHandle = NULL;
 TaskHandle_t xStateTaskHandle = NULL;
 TimerHandle_t xStudyTimer = NULL;
 TimerHandle_t xBreakTimer = NULL;
+TimerHandle_t xGraceTimer = NULL;
 SemaphoreHandle_t xStatusMutex = NULL;
 TaskHandle_t xWiFiTaskHandle = NULL;//leaadd
 // shared status variables
@@ -134,8 +156,15 @@ TickType_t remainingStudyTime = 0;
 QueueHandle_t xEventQueue = NULL; //leaadd
 uint32_t studyTimeMs = DEFAULT_STUDY_TIME_MS;   // can be changed by SET_TIME
 uint32_t breakTimeMs = DEFAULT_BREAK_TIME_MS;   // can be changed by SET_TIME
-uint8_t RemoteIP[] = {172, 20, 10, 1};   // phone hotspot IP
+uint8_t RemoteIP[] = {192, 168, 68, 54};   // phone hotspot IP
 int32_t wifiSocket = -1;                 // -1 = not connected yet
+VL53L0X_Dev_t vl53_dev;
+CoverState coverState = BOARD_NOT_COVERED;
+
+float magneticBaseline = 350.0f;
+
+uint8_t magneticChanged = 0;
+uint8_t previousSensorStatus = 255;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -153,9 +182,11 @@ static void MX_TIM15_Init(void);
 /* USER CODE BEGIN PFP */
 void ButtonTask(void *pvParameters);
 void StateMachineTask(void *pvParameters);
+void SensorTask(void *pvParameters);
 void UpdateLED(StateMachineState state);
 void StudyTimerCallback(TimerHandle_t xTimer);
 void BreakTimerCallback(TimerHandle_t xTimer);
+void GraceTimerCallback(TimerHandle_t xTimer);
 //void ProcessEvent(uint32_t event);//leaadd
 uint32_t EventToFlag(Event *evt);//leaadd
 void HandleSetTime(Event *evt);//leaadd
@@ -210,7 +241,31 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USB_OTG_FS_PCD_Init();
   MX_TIM15_Init();
+  BSP_MAGNETO_Init();
   /* USER CODE BEGIN 2 */
+  HAL_GPIO_WritePin(GPIOC, VL53L0X_XSHUT_Pin, GPIO_PIN_SET);
+  HAL_Delay(10);
+
+  vl53_dev.I2cHandle  = &hi2c2;
+  vl53_dev.I2cDevAddr = 0x52;
+  vl53_dev.Enabled    = 1;
+  vl53_dev.Id         = 0;
+  vl53_dev.DevLetter  = 'A';
+
+  if (VL53L0X_DataInit(&vl53_dev) == VL53L0X_ERROR_NONE){
+	  VL53L0X_DeviceInfo_t info;
+	  vl53_dev.Present = 1;
+      SetupSingleShot(vl53_dev);
+      if (VL53L0X_GetDeviceInfo(&vl53_dev, &info) == VL53L0X_ERROR_NONE){
+      }
+      else{
+    	  //add code to handle error
+      }
+  }
+  else{
+      // add code to handle error
+  }
+
   HAL_TIM_PWM_Start(&htim15, TIM_CHANNEL_1);
   __HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_1, 0);
   /* TEST: connect to Wi-Fi before starting the scheduler */
@@ -248,6 +303,7 @@ int main(void)
   /* USER CODE BEGIN RTOS_TIMERS */
   xStudyTimer = xTimerCreate("Study Timer", pdMS_TO_TICKS(studyTimeMs), pdFALSE, NULL, StudyTimerCallback);
   xBreakTimer = xTimerCreate("Break Timer", pdMS_TO_TICKS(breakTimeMs), pdFALSE, NULL, BreakTimerCallback);
+  xGraceTimer = xTimerCreate("Grace Timer", pdMS_TO_TICKS(GRACE_PERIOD_MS), pdFALSE, NULL, GraceTimerCallback);
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
@@ -264,16 +320,21 @@ int main(void)
   BaseType_t xReturned = xTaskCreate(ButtonTask, "Button Task New", 256,
   NULL, 1, &xButtonTaskHandle);
   if (xReturned != pdPASS)
-  ; //add code to handle error
+	  ; //add code to handle error
 
   xReturned = xTaskCreate(StateMachineTask, "State Machine Task", 256,
   NULL, 1, &xStateTaskHandle);
   if (xReturned != pdPASS)
-  ; //add code to handle error
+	  ; //add code to handle error
+
   xReturned = xTaskCreate(WiFiTask, "WiFi Task", 512, NULL, 1, &xWiFiTaskHandle);
   if (xReturned != pdPASS)
 	  printf("WiFi task create FAILED, free heap = %u bytes\r\n", (unsigned)xPortGetFreeHeapSize());
       ; // add code to handle error
+
+  xReturned = xTaskCreate(SensorTask, "Sensor Task", 256, NULL,1, NULL);
+  if (xReturned != pdPASS)
+	  ; //add code to handle error
 
   vTaskStartScheduler(); // start scheduler
   /* USER CODE END RTOS_THREADS */
@@ -1079,15 +1140,28 @@ void StateMachineTask(void *pvParameters)
     	}
 
     	if (gotEvent == pdTRUE){
-
         	if (xSemaphoreTake(xStatusMutex, portMAX_DELAY) == pdTRUE){
-				if (currentState == IDLE){
-					if (event & SHORT_PRESS_FLAG){
-						currentState = STUDYING;
-						remainingStudyTime = pdMS_TO_TICKS(studyTimeMs);
-						xTimerChangePeriod(xStudyTimer, remainingStudyTime, 0);
-					}
-				}
+        		if (currentState == IDLE){
+        		    if (event & PHONE_PLACED_FLAG){
+        		        coverState = BOARD_COVERED;
+        		        printf("Phone detected on board\r\n");
+        		    }
+        		    if (event & PHONE_REMOVED_FLAG){
+        		        coverState = BOARD_NOT_COVERED;
+        		        printf("Phone removed from board\r\n");
+        		    }
+        		    if (event & SHORT_PRESS_FLAG){
+        		        if (coverState == BOARD_COVERED){
+        		            currentState = STUDYING;
+        		            remainingStudyTime = pdMS_TO_TICKS(studyTimeMs);
+
+        		            xTimerChangePeriod(xStudyTimer, remainingStudyTime, 0);
+        		        }
+        		        else{
+        		            printf("Place phone before starting\r\n");
+        		        }
+        		    }
+        		}
 				else if (currentState == STUDYING){
 					if (event & SHORT_PRESS_FLAG){
 						remainingStudyTime = xTimerGetExpiryTime(xStudyTimer) - xTaskGetTickCount();
@@ -1101,7 +1175,26 @@ void StateMachineTask(void *pvParameters)
 					else if (event & STUDY_TIMER_FLAG){
 						xTimerChangePeriod(xBreakTimer, pdMS_TO_TICKS(breakTimeMs), 0);
 						currentState = BREAK;
-
+					}
+					else if (event & PHONE_REMOVED_FLAG){
+					    printf("Phone removed - starting grace period\r\n");
+					    xTimerStop(xGraceTimer, 0);
+					    xTimerStart(xGraceTimer, 0);
+					}
+					else if (event & PHONE_PLACED_FLAG){
+					    printf("Phone returned - stopping grace period\r\n");
+					    xTimerStop(xGraceTimer, 0);
+					}
+					else if (event & GRACE_TIMER_FLAG){
+					    printf("GRACE TIMER EXPIRED\n");
+					    remainingStudyTime = xTimerGetExpiryTime(xStudyTimer) - xTaskGetTickCount();
+					    xTimerStop(xStudyTimer, 0);
+					    currentState = FOCUS_REMINDER;
+					}
+					else if (event & CHEAT_FLAG){
+					    xTimerStop(xStudyTimer, 0);
+					    xTimerStop(xGraceTimer, 0);
+					    currentState = FOCUS_REMINDER;
 					}
 				}
 				else if (currentState == PAUSE){
@@ -1121,13 +1214,17 @@ void StateMachineTask(void *pvParameters)
 					}
 					else if (event & BREAK_TIMER_FLAG){
 						currentState = IDLE;
-						printf("CONGRATS ON A CYCLE\r\n");
 					}
 				}
 				else if (currentState == FOCUS_REMINDER){
-					if (event & LONG_PRESS_FLAG){
-						currentState = IDLE;
-					}
+					if (event & PHONE_PLACED_FLAG){
+					        printf("Phone returned\n");
+					        xTimerChangePeriod(xStudyTimer, remainingStudyTime, 0);
+					        currentState = STUDYING;
+					    }
+					    else if (event & LONG_PRESS_FLAG){
+					        currentState = IDLE;
+					    }
 				}
 				// Print the NEW state
 				if (currentState == IDLE) printf("STATE: IDLE\r\n");
@@ -1180,6 +1277,117 @@ void ButtonTask(void *pvParameters)
         }
     }
 }
+
+
+void SensorTask(void *pvParameters)
+{
+    uint8_t val;
+    uint8_t cnt;
+    uint8_t buff[2];
+
+    uint16_t range_mm;
+    int16_t magnetometerData[3];
+
+    for (;;)
+    {
+        /* Read magnetometer */
+
+    	BSP_MAGNETO_GetXYZ(magnetometerData);
+
+    	float magnitude = sqrtf(
+    	    (float)magnetometerData[0] * magnetometerData[0] +
+    	    (float)magnetometerData[1] * magnetometerData[1] +
+    	    (float)magnetometerData[2] * magnetometerData[2]
+    	);
+
+    	float difference = fabsf(magnitude - magneticBaseline);
+
+    	uint8_t magneticChanged = 0;
+    	uint8_t magnetTooStrong = 0;
+
+    	if (difference >= PHONE_MAG_MIN &&
+    	    difference <= PHONE_MAG_MAX)
+    	{
+    	    magneticChanged = 1;
+    	}
+    	else if (difference > MAGNET_CHEAT_LIMIT &&
+    	         difference < PHONE_MAG_MIN)
+    	{
+    	    magnetTooStrong = 1;
+    	}
+
+
+//        printf("MAG X: %d | Y: %d | Z: %d | Magnitude: %.2f | Changed: %d\r\n",
+//               magnetometerData[0],
+//               magnetometerData[1],
+//               magnetometerData[2],
+//               magnitude,
+//               magneticChanged);
+
+        /* Read ToF sensor */
+        val = 0;
+        cnt = 0;
+
+        VL53L0X_WrByte(&vl53_dev, 0x00, 0x01);
+
+        while (cnt < 100) {
+            VL53L0X_RdByte(&vl53_dev, 0x13, &val);
+            cnt++;
+            if ((val & 0x07) != 0) {
+                break;
+            }
+        }
+
+        if (cnt >= 100){
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        VL53L0X_ReadMulti(&vl53_dev, 0x1E, buff, 2);
+
+        range_mm = ((uint16_t)buff[0] << 8) | buff[1];
+
+        VL53L0X_WrByte(&vl53_dev, 0x0B, 0x01);
+
+//        printf("ToF Distance: %u mm\r\n", range_mm);
+
+        /* SENSOR FUSION */
+
+        Event evt;
+        uint8_t newStatus = 0;
+
+        if (magnetTooStrong == 1 && range_mm < TOF_PHONE_PRESENT_MM){
+            newStatus = EVT_CHEAT_DETECTED;
+        }
+        else if (magneticChanged == 1 && range_mm < TOF_PHONE_PRESENT_MM){
+            newStatus = EVT_PHONE_PLACED;
+        }
+        else if (magneticChanged == 0 && range_mm < TOF_PHONE_PRESENT_MM){
+            newStatus = EVT_CHEAT_DETECTED;
+        }
+        else if (range_mm > (TOF_PHONE_PRESENT_MM + TOF_HYSTERESIS_MM)){
+            newStatus = EVT_PHONE_REMOVED;
+        }
+        else{
+            newStatus = 255;
+        }
+
+        if (newStatus != 255 && newStatus != previousSensorStatus){
+            evt.type = newStatus;
+            evt.value1 = 0;
+            evt.value2 = 0;
+
+            if (xQueueSend(xEventQueue, &evt, 0) == pdTRUE){
+                previousSensorStatus = newStatus;
+            }
+        }
+//        printf("Magnitude: %.2f | Difference: %.2f\r\n",
+//               magnitude, difference);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+
 void StudyTimerCallback(TimerHandle_t xTimer){
     xTaskNotify(xStateTaskHandle, STUDY_TIMER_FLAG, eSetBits);
 }
@@ -1188,6 +1396,9 @@ void BreakTimerCallback(TimerHandle_t xTimer){
     xTaskNotify(xStateTaskHandle, BREAK_TIMER_FLAG, eSetBits);
 }
 
+void GraceTimerCallback(TimerHandle_t xTimer){
+    xTaskNotify(xStateTaskHandle, GRACE_TIMER_FLAG, eSetBits);
+}
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
 	BaseType_t xHigherPriorityTaskWoken = pdFALSE;
 	if (GPIO_Pin == GPIO_PIN_13) {
