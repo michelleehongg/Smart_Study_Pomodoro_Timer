@@ -92,8 +92,8 @@ typedef enum{
 #define CHEAT_FLAG          (1UL << 7)
 #define EVENT_QUEUE_LENGTH  10
 /* Update SSID and PASSWORD with own Access point settings */
-#define WIFI_SSID     "Michelle2324"
-#define WIFI_PASSWORD "5108266063"
+#define WIFI_SSID     "TP-Link_150A"
+#define WIFI_PASSWORD "13320744"
 
 #define REMOTE_PORT          8002
 #define WIFI_WRITE_TIMEOUT   10000   // ms
@@ -112,6 +112,11 @@ typedef enum{
 #define PHONE_MAG_MAX        7600.0f
 
 #define MAGNET_CHEAT_LIMIT   6500.0f
+
+#define configUSE_TICKLESS_IDLE 1
+#define configUSE_IDLE_HOOK 0
+#define configEXPECTED_IDLE_TIME_BEFORE_SLEEP 2
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -156,7 +161,7 @@ TickType_t remainingStudyTime = 0;
 QueueHandle_t xEventQueue = NULL; //leaadd
 uint32_t studyTimeMs = DEFAULT_STUDY_TIME_MS;   // can be changed by SET_TIME
 uint32_t breakTimeMs = DEFAULT_BREAK_TIME_MS;   // can be changed by SET_TIME
-uint8_t RemoteIP[] = {192, 168, 68, 54};   // phone hotspot IP
+uint8_t RemoteIP[] = {172, 31, 182, 147};   // phone hotspot IP
 int32_t wifiSocket = -1;                 // -1 = not connected yet
 VL53L0X_Dev_t vl53_dev;
 CoverState coverState = BOARD_NOT_COVERED;
