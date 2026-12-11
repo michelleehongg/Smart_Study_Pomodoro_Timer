@@ -63,6 +63,11 @@ typedef struct {//leaadd
     uint16_t  value2;     // e.g. break minutes
 } Event;
 
+
+
+
+
+
 typedef enum{
     BOARD_NOT_COVERED,
     BOARD_COVERED
@@ -71,6 +76,10 @@ typedef enum{
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+//#define configUSE_TICKLESS_IDLE 1
+//#define configUSE_IDLE_HOOK 0
+//#define configEXPECTED_IDLE_TIME_BEFORE_SLEEP 2
+
 #define SHORT_PRESS_FLAG  (1UL << 1)
 #define LONG_PRESS_FLAG   (1UL << 2)
 #define LONG_PRESS_MS  1000
@@ -92,8 +101,8 @@ typedef enum{
 #define CHEAT_FLAG          (1UL << 7)
 #define EVENT_QUEUE_LENGTH  10
 /* Update SSID and PASSWORD with own Access point settings */
-#define WIFI_SSID     "Michelle2324"
-#define WIFI_PASSWORD "5108266063"
+#define WIFI_SSID     "iPhone"
+#define WIFI_PASSWORD "handsome"
 
 #define REMOTE_PORT          8002
 #define WIFI_WRITE_TIMEOUT   10000   // ms
@@ -142,6 +151,7 @@ PCD_HandleTypeDef hpcd_USB_OTG_FS;
 //  .priority = (osPriority_t) osPriorityNormal,
 //};
 /* USER CODE BEGIN PV */
+
 TaskHandle_t xButtonTaskHandle = NULL;
 TaskHandle_t xStateTaskHandle = NULL;
 TimerHandle_t xStudyTimer = NULL;
@@ -149,6 +159,7 @@ TimerHandle_t xBreakTimer = NULL;
 TimerHandle_t xGraceTimer = NULL;
 SemaphoreHandle_t xStatusMutex = NULL;
 TaskHandle_t xWiFiTaskHandle = NULL;//leaadd
+TaskHandle_t xSensorTaskHandle = NULL;//testmemory
 // shared status variables
 StateMachineState currentState = IDLE;
 TickType_t remainingStudyTime = 0;
@@ -156,7 +167,7 @@ TickType_t remainingStudyTime = 0;
 QueueHandle_t xEventQueue = NULL; //leaadd
 uint32_t studyTimeMs = DEFAULT_STUDY_TIME_MS;   // can be changed by SET_TIME
 uint32_t breakTimeMs = DEFAULT_BREAK_TIME_MS;   // can be changed by SET_TIME
-uint8_t RemoteIP[] = {192, 168, 68, 54};   // phone hotspot IP
+uint8_t RemoteIP[] = {172, 20, 10, 1};   // phone hotspot IP 192, 168, 68, 54
 int32_t wifiSocket = -1;                 // -1 = not connected yet
 VL53L0X_Dev_t vl53_dev;
 CoverState coverState = BOARD_NOT_COVERED;
@@ -165,6 +176,10 @@ float magneticBaseline = 350.0f;
 
 uint8_t magneticChanged = 0;
 uint8_t previousSensorStatus = 255;
+
+volatile uint32_t g_tofMm = 0;     // ToF distance for testing
+volatile uint32_t g_magDiff = 0;   // for stesting
+volatile uint32_t g_led = 0;       // LED for testing
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -193,6 +208,7 @@ void HandleSetTime(Event *evt);//leaadd
 void WiFiTask(void *pvParameters);//leaadd
 void HandlePhoneCommand(char *cmd, char *reply, size_t replyLen);//leaadd
 const char *StateName(StateMachineState s);//leaadd
+void PrintMemoryUsage(void);//memorylea
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -332,7 +348,7 @@ int main(void)
 	  printf("WiFi task create FAILED, free heap = %u bytes\r\n", (unsigned)xPortGetFreeHeapSize());
       ; // add code to handle error
 
-  xReturned = xTaskCreate(SensorTask, "Sensor Task", 256, NULL,1, NULL);
+  xReturned = xTaskCreate(SensorTask, "Sensor Task", 256, NULL,1, &xSensorTaskHandle); //memorytest change last null to this
   if (xReturned != pdPASS)
 	  ; //add code to handle error
 
@@ -931,6 +947,19 @@ const char *StateName(StateMachineState s)//leaadd
         default:             return "UNKNOWN";
     }
 }
+
+
+void PrintMemoryUsage(void)
+{
+    //printf("--- Memory usage (stack free = words) ---\r\n");
+   // printf("ButtonTask  free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xButtonTaskHandle));
+   // printf("StateTask   free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xStateTaskHandle));
+   // printf("WiFiTask    free: %u / 512\r\n", (unsigned)uxTaskGetStackHighWaterMark(xWiFiTaskHandle));
+  //  printf("SensorTask  free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xSensorTaskHandle));
+  //  printf("Heap free now: %u B, min ever: %u B (of 20480)\r\n",
+   //        (unsigned)xPortGetFreeHeapSize(), (unsigned)xPortGetMinimumEverFreeHeapSize());
+}
+
 void HandlePhoneCommand(char *cmd, char *reply, size_t replyLen)//leaadd
 {
     int study, brk;
@@ -1024,6 +1053,14 @@ void WiFiTask(void *pvParameters)//leaadd
     char reply[80];
     StateMachineState lastState = IDLE;   // the state we sent last time
     for (;;) {
+
+        static int memCount = 0; // formemory
+        if (++memCount >= 100) {   // about every 10 s
+            memCount = 0;
+            PrintMemoryUsage();
+        }
+
+
         if (WIFI_ReceiveData(wifiSocket, rxData, sizeof(rxData) - 1, &rxLen, WIFI_READ_TIMEOUT) == WIFI_STATUS_OK
             && rxLen > 0) {
             rxData[rxLen] = 0;                      // end the string
@@ -1085,7 +1122,7 @@ void UpdateLED(StateMachineState state){
     else{
         ledBrightness = 0;
     }
-
+    g_led = ledBrightness;//for testing
     __HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_1, ledBrightness);
 }
 
@@ -1192,6 +1229,8 @@ void StateMachineTask(void *pvParameters)
 					    currentState = FOCUS_REMINDER;
 					}
 					else if (event & CHEAT_FLAG){
+					    printf("Cheat detected: non-phone object\r\n");                              // 新加：测试证据
+					    remainingStudyTime = xTimerGetExpiryTime(xStudyTimer) - xTaskGetTickCount(); // 新加：修 bug
 					    xTimerStop(xStudyTimer, 0);
 					    xTimerStop(xGraceTimer, 0);
 					    currentState = FOCUS_REMINDER;
@@ -1301,7 +1340,7 @@ void SensorTask(void *pvParameters)
     	);
 
     	float difference = fabsf(magnitude - magneticBaseline);
-
+    	g_magDiff = (uint32_t)difference;//for testing
     	uint8_t magneticChanged = 0;
     	uint8_t magnetTooStrong = 0;
 
@@ -1346,7 +1385,7 @@ void SensorTask(void *pvParameters)
         VL53L0X_ReadMulti(&vl53_dev, 0x1E, buff, 2);
 
         range_mm = ((uint16_t)buff[0] << 8) | buff[1];
-
+        g_tofMm = range_mm;//for testing
         VL53L0X_WrByte(&vl53_dev, 0x0B, 0x01);
 
 //        printf("ToF Distance: %u mm\r\n", range_mm);
@@ -1381,6 +1420,37 @@ void SensorTask(void *pvParameters)
                 previousSensorStatus = newStatus;
             }
         }
+
+// anti-shake
+        /* Debounce: send an event only after 2 same readings in a row (about 1 s) */
+        /*
+        static uint8_t candidate = 255;
+        static uint8_t sameCount = 0;
+
+        if (newStatus != 255 && newStatus != previousSensorStatus){
+            if (newStatus == candidate){
+                sameCount++;
+            } else {
+                candidate = newStatus;
+                sameCount = 1;
+            }
+
+            if (sameCount >= ((newStatus == EVT_CHEAT_DETECTED) ? 4 : 2)){
+                evt.type = newStatus;
+                evt.value1 = 0;
+                evt.value2 = 0;
+                if (xQueueSend(xEventQueue, &evt, 0) == pdTRUE){
+                    previousSensorStatus = newStatus;
+                    printf("Sensor event %d (ToF %u mm, mag diff %d)\r\n",
+                           newStatus, range_mm, (int)difference);
+                }
+                sameCount = 0;
+            }
+        } else {
+            candidate = 255;
+            sameCount = 0;
+        }
+*/
 //        printf("Magnitude: %.2f | Difference: %.2f\r\n",
 //               magnitude, difference);
         vTaskDelay(pdMS_TO_TICKS(500));

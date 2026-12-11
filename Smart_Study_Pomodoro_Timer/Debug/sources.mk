@@ -24,6 +24,7 @@ C_DEPS :=
 SUBDIRS := \
 Core/Src \
 Core/Startup \
+Core/vl53l0x \
 Drivers/BSP/B-L475E-IOT01 \
 Drivers/BSP/Components/cs42l51 \
 Drivers/BSP/Components/cs43l22 \
