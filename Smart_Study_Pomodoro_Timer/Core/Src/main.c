@@ -154,6 +154,7 @@ TimerHandle_t xBreakTimer = NULL;
 TimerHandle_t xGraceTimer = NULL;
 SemaphoreHandle_t xStatusMutex = NULL;
 TaskHandle_t xWiFiTaskHandle = NULL;//leaadd
+TaskHandle_t xSensorTaskHandle = NULL;//testmemory
 // shared status variables
 StateMachineState currentState = IDLE;
 TickType_t remainingStudyTime = 0;
@@ -170,6 +171,10 @@ float magneticBaseline = 350.0f;
 
 uint8_t magneticChanged = 0;
 uint8_t previousSensorStatus = 255;
+
+volatile uint32_t g_tofMm = 0;     // ToF distance for testing
+volatile uint32_t g_magDiff = 0;   // for stesting
+volatile uint32_t g_led = 0;       // LED for testing
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -198,6 +203,7 @@ void HandleSetTime(Event *evt);//leaadd
 void WiFiTask(void *pvParameters);//leaadd
 void HandlePhoneCommand(char *cmd, char *reply, size_t replyLen);//leaadd
 const char *StateName(StateMachineState s);//leaadd
+void PrintMemoryUsage(void);//memorylea
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -337,7 +343,7 @@ int main(void)
 	  printf("WiFi task create FAILED, free heap = %u bytes\r\n", (unsigned)xPortGetFreeHeapSize());
       ; // add code to handle error
 
-  xReturned = xTaskCreate(SensorTask, "Sensor Task", 256, NULL,1, NULL);
+  xReturned = xTaskCreate(SensorTask, "Sensor Task", 256, NULL,1, &xSensorTaskHandle); //memorytest change last null to this
   if (xReturned != pdPASS)
 	  ; //add code to handle error
 
@@ -936,6 +942,18 @@ const char *StateName(StateMachineState s)//leaadd
         default:             return "UNKNOWN";
     }
 }
+
+void PrintMemoryUsage(void)
+{
+    printf("--- Memory usage (stack free = words) ---\r\n");
+    printf("ButtonTask  free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xButtonTaskHandle));
+    printf("StateTask   free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xStateTaskHandle));
+    printf("WiFiTask    free: %u / 512\r\n", (unsigned)uxTaskGetStackHighWaterMark(xWiFiTaskHandle));
+    printf("SensorTask  free: %u / 256\r\n", (unsigned)uxTaskGetStackHighWaterMark(xSensorTaskHandle));
+    printf("Heap free now: %u B, min ever: %u B (of 20480)\r\n",
+           (unsigned)xPortGetFreeHeapSize(), (unsigned)xPortGetMinimumEverFreeHeapSize());
+}
+
 void HandlePhoneCommand(char *cmd, char *reply, size_t replyLen)//leaadd
 {
     int study, brk;
@@ -1029,6 +1047,12 @@ void WiFiTask(void *pvParameters)//leaadd
     char reply[80];
     StateMachineState lastState = IDLE;   // the state we sent last time
     for (;;) {
+        static int memCount = 0; // formemory
+        if (++memCount >= 100) {   // about every 10 s
+            memCount = 0;
+            PrintMemoryUsage();
+        }
+
         if (WIFI_ReceiveData(wifiSocket, rxData, sizeof(rxData) - 1, &rxLen, WIFI_READ_TIMEOUT) == WIFI_STATUS_OK
             && rxLen > 0) {
             rxData[rxLen] = 0;                      // end the string
@@ -1090,7 +1114,7 @@ void UpdateLED(StateMachineState state){
     else{
         ledBrightness = 0;
     }
-
+    g_led = ledBrightness;//for testing
     __HAL_TIM_SET_COMPARE(&htim15, TIM_CHANNEL_1, ledBrightness);
 }
 
@@ -1197,6 +1221,8 @@ void StateMachineTask(void *pvParameters)
 					    currentState = FOCUS_REMINDER;
 					}
 					else if (event & CHEAT_FLAG){
+					    printf("Cheat detected: non-phone object\r\n");                              // 新加：测试证据
+					    remainingStudyTime = xTimerGetExpiryTime(xStudyTimer) - xTaskGetTickCount(); // 新加：修 bug
 					    xTimerStop(xStudyTimer, 0);
 					    xTimerStop(xGraceTimer, 0);
 					    currentState = FOCUS_REMINDER;
@@ -1306,7 +1332,7 @@ void SensorTask(void *pvParameters)
     	);
 
     	float difference = fabsf(magnitude - magneticBaseline);
-
+    	g_magDiff = (uint32_t)difference;//for testing
     	uint8_t magneticChanged = 0;
     	uint8_t magnetTooStrong = 0;
 
@@ -1351,7 +1377,7 @@ void SensorTask(void *pvParameters)
         VL53L0X_ReadMulti(&vl53_dev, 0x1E, buff, 2);
 
         range_mm = ((uint16_t)buff[0] << 8) | buff[1];
-
+        g_tofMm = range_mm;//for testing
         VL53L0X_WrByte(&vl53_dev, 0x0B, 0x01);
 
 //        printf("ToF Distance: %u mm\r\n", range_mm);
